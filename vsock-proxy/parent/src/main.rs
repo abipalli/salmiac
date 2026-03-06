@@ -9,20 +9,21 @@ mod packet_capture;
 mod parent;
 
 use std::process;
+use std::thread;
 
 use api_model::ByteUnit;
 use clap::{App, AppSettings, Arg, ArgMatches};
 use log::{error, info, warn};
 use shared::models::UserProgramExitStatus;
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<(), String> {
+const DEFAULT_PARENT_WORKER_THREADS: usize = 2;
+const PARENT_WORKER_THREADS_ENV: &str = "ENCLAVEOS_PARENT_WORKER_THREADS";
+
+fn main() -> Result<(), String> {
     env_logger::init();
+    let runtime = build_runtime()?;
 
-    let matches = console_arguments();
-    let parent_args = ParentConsoleArguments::new(&matches);
-
-    match parent::run(parent_args).await {
+    match runtime.block_on(async_main()) {
         Ok(UserProgramExitStatus::ExitCode(code)) => {
             info!("User program exits with code: {}", code);
             process::exit(code)
@@ -36,6 +37,44 @@ async fn main() -> Result<(), String> {
             process::exit(-1);
         }
     }
+}
+
+fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(parent_worker_threads())
+        .enable_all()
+        .build()
+        .map_err(|err| format!("Failed to build Tokio runtime: {:?}", err))
+}
+
+fn parent_worker_threads() -> usize {
+    match std::env::var(PARENT_WORKER_THREADS_ENV) {
+        Ok(value) => match value.parse::<usize>() {
+            Ok(threads) if threads > 0 => threads,
+            _ => {
+                warn!(
+                    "Invalid {} value {:?}; falling back to host parallelism",
+                    PARENT_WORKER_THREADS_ENV,
+                    value
+                );
+                default_parent_worker_threads()
+            }
+        },
+        Err(_) => default_parent_worker_threads(),
+    }
+}
+
+fn default_parent_worker_threads() -> usize {
+    thread::available_parallelism()
+        .map(|parallelism| parallelism.get())
+        .unwrap_or(DEFAULT_PARENT_WORKER_THREADS)
+}
+
+async fn async_main() -> Result<UserProgramExitStatus, String> {
+    let matches = console_arguments();
+    let parent_args = ParentConsoleArguments::new(&matches);
+
+    parent::run(parent_args).await
 }
 
 struct ParentConsoleArguments {

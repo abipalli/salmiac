@@ -11,11 +11,14 @@ use log::{info, warn};
 use pcap::{Active, Capture, Device, Direction, Packet, PacketCodec};
 use shared::socket::{AsyncReadLvStream, AsyncWriteLvStream};
 use tokio::io;
-use tokio::io::{ReadHalf, WriteHalf};
+use tokio::io::{AsyncWriteExt, BufWriter, ReadHalf, WriteHalf};
+use tokio::time::{Duration, interval, MissedTickBehavior};
 use tokio::task::JoinHandle;
 use tokio_vsock::VsockStream as AsyncVsockStream;
 
 use crate::network::{recompute_packet_checksum, ChecksumComputationError};
+
+const RECOMPUTE_PCAP_CHECKSUMS_ENV: &str = "ENCLAVEOS_RECOMPUTE_PCAP_CHECKSUMS";
 
 pub(crate) struct PcapLoopsResult {
     pub(crate) pcap_to_vsock: JoinHandle<Result<(), String>>,
@@ -46,7 +49,7 @@ pub(crate) fn start_pcap_loops(network_device: Device, vsock: AsyncVsockStream) 
 
 async fn read_from_device_async(
     capture: Capture<Active>,
-    mut enclave_stream: WriteHalf<AsyncVsockStream>,
+    enclave_stream: WriteHalf<AsyncVsockStream>,
 ) -> Result<(), String> {
     struct Raw;
 
@@ -68,31 +71,57 @@ async fn read_from_device_async(
     }
 
     let mut unsupported_protocols = HashSet::<u8>::new();
+    let recompute_checksums = should_recompute_packet_checksums();
 
     let mut capture = capture
         .stream(Raw)
         .map_err(|err| format!("Failed to convert capture to stream: {:?}", err))?;
 
-    while let Some(pkt) = capture.next().await {
+    if !recompute_checksums {
+        info!(
+            "{} disabled; forwarding captured packets without checksum recomputation",
+            RECOMPUTE_PCAP_CHECKSUMS_ENV
+        );
+    }
+
+    let buf_size = pcap_batch_buf_size();
+    let mut enclave_stream = BufWriter::with_capacity(buf_size, enclave_stream);
+    info!("pcap-to-vsock write buffer: {} bytes", buf_size);
+
+    let flush_ms = pcap_flush_interval_ms();
+    let mut flush_tick = interval(Duration::from_millis(flush_ms));
+    flush_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            biased;
+
+            pkt = capture.next() => {
+                let pkt = match pkt {
+                    Some(p) => p,
+                    None => break,
+                };
         if let Err(err) = async {
             let mut data = pkt.map_err(|err| format!("error reading from pcap device: {:?}", err))??;
-            // We do packet checksum recomputation to fix the checksum of the packets that come from host’s network device when network-local request (request to a service running on a host) is being made inside the enclave.
-            // If we don’t do that the kernel inside the enclave will just drop packets it deems incorrect (because of the wrong checksum) and no connection would get established.
-            // In a regular case when enclave connects to an external service the incoming packets first hits host’s physical network device that computes the checksum.
-            // In case of a network-local request Salmiac captures the packets before they hit host’s device and the kernel inside the enclave rejects them having bad checksum.
-            match recompute_packet_checksum(&mut data) {
-                Err(ChecksumComputationError::UnsupportedProtocol(protocol)) => {
-                    if unsupported_protocols.insert(protocol) {
-                        warn!(
-                            "Unsupported protocol {} encountered when recomputing checksum for a packet.",
-                            protocol
-                        );
+            if recompute_checksums {
+                // We do packet checksum recomputation to fix the checksum of the packets that come from host’s network device when network-local request (request to a service running on a host) is being made inside the enclave.
+                // If we don’t do that the kernel inside the enclave will just drop packets it deems incorrect (because of the wrong checksum) and no connection would get established.
+                // In a regular case when enclave connects to an external service the incoming packets first hits host’s physical network device that computes the checksum.
+                // In case of a network-local request Salmiac captures the packets before they hit host’s device and the kernel inside the enclave rejects them having bad checksum.
+                match recompute_packet_checksum(&mut data) {
+                    Err(ChecksumComputationError::UnsupportedProtocol(protocol)) => {
+                        if unsupported_protocols.insert(protocol) {
+                            warn!(
+                                "Unsupported protocol {} encountered when recomputing checksum for a packet.",
+                                protocol
+                            );
+                        }
                     }
+                    Err(ChecksumComputationError::Err(err)) => {
+                        return Err(format!("error recomputing packet checksum: {:?}", err));
+                    }
+                    Ok(_) => {}
                 }
-                Err(ChecksumComputationError::Err(err)) => {
-                    return Err(format!("error recomputing packet checksum: {:?}", err));
-                }
-                Ok(_) => {}
             }
 
             enclave_stream
@@ -104,8 +133,13 @@ async fn read_from_device_async(
         {
             warn!("Failed to process packet towards enclave: {}", err);
         }
+            }
+            _ = flush_tick.tick() => {
+                let _ = enclave_stream.flush().await;
+            }
+        }
     }
-
+    let _ = enclave_stream.flush().await;
     Ok(())
 }
 
@@ -137,6 +171,50 @@ enum Mode {
     Write,
 }
 
+fn should_recompute_packet_checksums() -> bool {
+    match std::env::var(RECOMPUTE_PCAP_CHECKSUMS_ENV) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => {
+                warn!(
+                    "Invalid {} value {:?}; defaulting to checksum recomputation enabled",
+                    RECOMPUTE_PCAP_CHECKSUMS_ENV,
+                    value
+                );
+                true
+            }
+        },
+        Err(_) => true,
+    }
+}
+
+const DEFAULT_PCAP_BATCH_BUF_SIZE: usize = 65536;
+const PCAP_BATCH_BUF_SIZE_ENV: &str = "ENCLAVEOS_PCAP_BATCH_BUF_SIZE";
+const DEFAULT_PCAP_FLUSH_INTERVAL_MS: u64 = 1;
+const PCAP_FLUSH_INTERVAL_MS_ENV: &str = "ENCLAVEOS_PCAP_FLUSH_INTERVAL_MS";
+
+fn pcap_batch_buf_size() -> usize {
+    std::env::var(PCAP_BATCH_BUF_SIZE_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_PCAP_BATCH_BUF_SIZE)
+}
+
+fn pcap_flush_interval_ms() -> u64 {
+    std::env::var(PCAP_FLUSH_INTERVAL_MS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_PCAP_FLUSH_INTERVAL_MS)
+}
+
+fn configured_pcap_filter() -> Option<String> {
+    std::env::var("ENCLAVEOS_PCAP_FILTER")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 fn open_packet_capture(device: pcap::Device, mode: Mode) -> Result<Capture<Active>, String> {
     let device_name = device.name.clone();
     let capture = Capture::from_device(device)
@@ -164,6 +242,13 @@ fn open_packet_capture(device: pcap::Device, mode: Mode) -> Result<Capture<Activ
         capture
             .direction(Direction::In)
             .map_err(|err| format!("Failed to set pcap capture directoin {:?}", err))?;
+
+        if let Some(filter) = configured_pcap_filter() {
+            info!("Applying pcap filter on device {}: {}", device_name, filter);
+            capture
+                .filter(&filter, true)
+                .map_err(|err| format!("Failed to set pcap filter {:?} on {}: {:?}", filter, device_name, err))?;
+        }
     }
 
     Ok(capture)
