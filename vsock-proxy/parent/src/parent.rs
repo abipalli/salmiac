@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::{env, fs};
 
 use async_process::Command;
@@ -28,6 +29,9 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_vsock::{VsockListener as AsyncVsockListener, VsockStream as AsyncVsockStream};
 
+#[cfg(feature = "metrics")]
+use crate::metrics::start_metrics_server;
+use crate::metrics::VsockProxyMetrics;
 use crate::network::{
     choose_addrs_for_private_taps, list_network_devices, set_up_private_tap_devices, setup_network_devices, PairedPcapDevice,
     PairedTapDevice,
@@ -418,8 +422,12 @@ fn start_background_tasks(
 ) -> Result<FuturesUnordered<JoinHandle<Result<(), String>>>, String> {
     let result = FuturesUnordered::new();
 
+    let metrics = Arc::new(VsockProxyMetrics::default());
+    #[cfg(feature = "metrics")]
+    result.push(start_metrics_server(metrics.clone()));
+
     for paired_device in parent_setup_result.network_devices {
-        let res = start_pcap_loops(paired_device.pcap, paired_device.vsock)?;
+        let res = start_pcap_loops(paired_device.pcap, paired_device.vsock, metrics.clone())?;
 
         result.push(res.pcap_to_vsock);
         result.push(res.vsock_to_pcap);

@@ -23,6 +23,9 @@ pcap = { version = "2.2.0", git = "https://github.com/fortanix/pcap.git", branch
 rtnetlink = "0.8.0"
 shared = { path = "../shared" }
 tempdir = "0.3.7"
-tokio = { version = "1.21.1", features = ["macros", "rt", "rt-multi-thread", "io-std", "io-util"] }
+tokio = { version = "1.21.1", features = ["macros", "rt", "rt-multi-thread", "io-std", "io-util", "net"] }
 tokio-vsock = "0.3.1"
 tun = { version = "0.5.3", features = ["async"] }
+
+[features]
+metrics = []

@@ -28,5 +28,8 @@ iptables -A INPUT -m socket -j ACCEPT
 # uses its embedded dns resolver
 iptables -A INPUT -i lo -s 0.0.0.0/0 -d 0.0.0.0/0 -j ACCEPT
 
+# Accept incoming traffic on the vsock-proxy metrics port
+iptables -A INPUT -p tcp --dport 29001 -j ACCEPT
+
 # Drop all other incoming traffic
 iptables -P INPUT DROP

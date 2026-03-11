@@ -5,6 +5,9 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 use std::collections::HashSet;
+#[cfg(feature = "metrics")]
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use futures::{SinkExt, StreamExt};
 use log::{info, warn};
@@ -15,6 +18,7 @@ use tokio::io::{ReadHalf, WriteHalf};
 use tokio::task::JoinHandle;
 use tokio_vsock::VsockStream as AsyncVsockStream;
 
+use crate::metrics::VsockProxyMetrics;
 use crate::network::{recompute_packet_checksum, ChecksumComputationError};
 
 pub(crate) struct PcapLoopsResult {
@@ -28,15 +32,20 @@ pub(crate) struct PcapLoopsResult {
 /// Network forwarding tasks never exit during normal parent execution and it is considered an error if they do.
 /// # Returns
 /// Handles to two network forwarding tasks
-pub(crate) fn start_pcap_loops(network_device: Device, vsock: AsyncVsockStream) -> Result<PcapLoopsResult, String> {
+pub(crate) fn start_pcap_loops(
+    network_device: Device,
+    vsock: AsyncVsockStream,
+    metrics: Arc<VsockProxyMetrics>,
+) -> Result<PcapLoopsResult, String> {
     let read_capture = open_packet_capture(network_device.clone(), Mode::Read)?;
     let write_capture = open_packet_capture(network_device, Mode::Write)?;
 
     let (vsock_read, vsock_write) = io::split(vsock);
 
-    let pcap_to_vsock = tokio::spawn(read_from_device_async(read_capture, vsock_write));
+    let m1 = metrics.clone();
+    let pcap_to_vsock = tokio::spawn(read_from_device_async(read_capture, vsock_write, m1));
 
-    let vsock_to_pcap = tokio::spawn(write_to_device_async(write_capture, vsock_read));
+    let vsock_to_pcap = tokio::spawn(write_to_device_async(write_capture, vsock_read, metrics));
 
     Ok(PcapLoopsResult {
         pcap_to_vsock,
@@ -47,6 +56,7 @@ pub(crate) fn start_pcap_loops(network_device: Device, vsock: AsyncVsockStream) 
 async fn read_from_device_async(
     capture: Capture<Active>,
     mut enclave_stream: WriteHalf<AsyncVsockStream>,
+    metrics: Arc<VsockProxyMetrics>,
 ) -> Result<(), String> {
     struct Raw;
 
@@ -95,13 +105,24 @@ async fn read_from_device_async(
                 Ok(_) => {}
             }
 
+            #[cfg(feature = "metrics")]
+            let len = data.len() as u64;
             enclave_stream
                 .write_lv_bytes(&data)
                 .await
-                .map_err(|err| format!("error writing to vsock {:?}", err))
+                .map_err(|err| format!("error writing to vsock {:?}", err))?;
+
+            #[cfg(feature = "metrics")]
+            {
+                metrics.pcap_to_vsock_packets.fetch_add(1, Ordering::Relaxed);
+                metrics.pcap_to_vsock_bytes.fetch_add(len, Ordering::Relaxed);
+            }
+            Ok::<(), String>(())
         }
         .await
         {
+            #[cfg(feature = "metrics")]
+            metrics.pcap_to_vsock_errors.fetch_add(1, Ordering::Relaxed);
             warn!("Failed to process packet towards enclave: {}", err);
         }
     }
@@ -109,7 +130,11 @@ async fn read_from_device_async(
     Ok(())
 }
 
-async fn write_to_device_async(capture: Capture<Active>, mut from_enclave: ReadHalf<AsyncVsockStream>) -> Result<(), String> {
+async fn write_to_device_async(
+    capture: Capture<Active>,
+    mut from_enclave: ReadHalf<AsyncVsockStream>,
+    metrics: Arc<VsockProxyMetrics>,
+) -> Result<(), String> {
     let mut capture = capture
         .sink()
         .map_err(|err| format!("Failed to convert capture to sink: {:?}", err))?;
@@ -120,13 +145,24 @@ async fn write_to_device_async(capture: Capture<Active>, mut from_enclave: ReadH
                 .await
                 .map_err(|err| format!("error reading from vsock: {:?}", err))?;
 
+            #[cfg(feature = "metrics")]
+            let len = packet.len() as u64;
             capture
                 .send(packet)
                 .await
-                .map_err(|err| format!("error writing to pcap device: {:?}", err))
+                .map_err(|err| format!("error writing to pcap device: {:?}", err))?;
+
+            #[cfg(feature = "metrics")]
+            {
+                metrics.vsock_to_pcap_packets.fetch_add(1, Ordering::Relaxed);
+                metrics.vsock_to_pcap_bytes.fetch_add(len, Ordering::Relaxed);
+            }
+            Ok::<(), String>(())
         }
         .await
         {
+            #[cfg(feature = "metrics")]
+            metrics.vsock_to_pcap_errors.fetch_add(1, Ordering::Relaxed);
             warn!("Failed to process packet from enclave: {}", err);
         }
     }
@@ -164,6 +200,13 @@ fn open_packet_capture(device: pcap::Device, mode: Mode) -> Result<Capture<Activ
         capture
             .direction(Direction::In)
             .map_err(|err| format!("Failed to set pcap capture directoin {:?}", err))?;
+
+        #[cfg(feature = "metrics")]
+        {
+            capture
+                .filter("not port 29001", true)
+                .map_err(|err| format!("Failed to set pcap BPF filter {:?}", err))?;
+        }
     }
 
     Ok(capture)
